@@ -1,63 +1,104 @@
-name: Deploy Rabbit LMS 
+name: Deploy Rabbit LMS
 
-# Manual-only: this workflow deploys to an EC2 instance through
-# AWS Systems Manager (SSM). Run it from the Actions tab while that instance
-# is running. Restore the push trigger to auto-deploy again.
 on:
+  push:
+    branches: [main]
+    paths:
+      - "rabbit/**"
+      - "deploy.sh"
+      - "docker-compose.yml"
+      - ".github/workflows/rabbit-github.yml"
   workflow_dispatch:
+    inputs:
+      image_tag:
+        description: "To roll back, paste an old image tag from ECR"
 
 permissions:
   id-token: write
   contents: read
 
-env: 
-  AWS_REGION: ${{ vars.AWS_REGION }}
-  REGISTRY: 926337676555.dkr.ecr.eu-west-2.amazonaws.com
-  IMAGE_TAG: ${{ github.sha }}
+concurrency: rabbit-production
+
+env:
+  ECR: 926337676555.dkr.ecr.eu-west-2.amazonaws.com
+  IMAGE_TAG: ${{ inputs.image_tag || github.sha }}
 
 jobs:
-  build-and-deploy:
-    name: Build and Deploy Rabbit LMS
+  deploy:
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Configure AWS credentials
+      - name: Build images
+        if: ${{ !inputs.image_tag }}
+        run: |
+          docker build -t "$ECR/rabbit-backend:$IMAGE_TAG" -f rabbit/backend/Dockerfile rabbit
+          docker build -t "$ECR/rabbit-frontend:$IMAGE_TAG" --build-arg VITE_BACKEND_URL=https://rabbit.apps.devs.surf rabbit/frontend
+
+      - name: Scan backend
+        if: ${{ !inputs.image_tag }}
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          image-ref: ${{ env.ECR }}/rabbit-backend:${{ env.IMAGE_TAG }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+
+      - name: Scan frontend
+        if: ${{ !inputs.image_tag }}
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
+        with:
+          image-ref: ${{ env.ECR }}/rabbit-frontend:${{ env.IMAGE_TAG }}
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+
+      - name: Log in to AWS
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ${{ env.AWS_REGION }}
+          aws-region: eu-west-2
 
-      - name: Login to Amazon ECR
-        id: login-ecr
+      - name: Log in to ECR
         uses: aws-actions/amazon-ecr-login@v2
 
-      - name: Build and push Rabbit frontend
-        uses: docker/build-push-action@v6
-        with: 
-          context: ./rabbit/frontend
-          file: ./rabbit/frontend/Dockerfile
-          push: true
-          tags: |
-            ${{ steps.login-ecr.outputs.registry }}/rabbit-frontend:${{ env.IMAGE_TAG }}
-          build-args: |
-            VITE_BACKEND_URL=https://rabbit.apps.devs.surf
+      # An image that is already in ECR is kept as it is
+      - name: Push images
+        id: push
+        if: ${{ !inputs.image_tag }}
+        run: |
+          for REPO in rabbit-backend rabbit-frontend; do
+            FOUND=$(aws ecr batch-get-image --repository-name $REPO --image-ids imageTag="$IMAGE_TAG" --query 'length(images)' --output text)
+            if [ "$FOUND" = 0 ]; then
+              NEW="$NEW $REPO"
+              echo "new=$NEW" >> "$GITHUB_OUTPUT"
+              docker push "$ECR/$REPO:$IMAGE_TAG"
+            fi
+          done
 
-      - name: Build and push Rabbit backend
-        uses: docker/build-push-action@v6 
-        with: 
-          context: ./rabbit/backend
-          file: ./rabbit/backend/Dockerfile
-          push: true
-          tags: |
-            ${{ steps.login-ecr.outputs.registry }}/rabbit-backend:${{ env.IMAGE_TAG }}
+      - name: Deploy to server
+        id: deploy
+        timeout-minutes: 15
+        run: |
+          SERVER=$(aws ec2 describe-instances --filters Name=tag:Name,Values=3app-server-server Name=instance-state-name,Values=running --query 'Reservations[0].Instances[0].InstanceId' --output text)
+          sed -i 's/\r$//' deploy.sh
+          FILES=$(tar -cz deploy.sh docker-compose.yml | base64 -w0)
+          COMMAND=$(aws ssm send-command --instance-ids "$SERVER" --document-name AWS-RunShellScript \
+            --parameters "{\"commands\":[\"cd /home/ubuntu/rabbit-lms && echo $FILES | base64 -d | tar -xz --no-same-owner && bash deploy.sh $IMAGE_TAG\"]}" \
+            --query Command.CommandId --output text)
 
-      - name: Deploy Rabbit LMS to EC2
-        env: 
-          AWS_REGION: ${{ env.AWS_REGION }}
-          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
-          REGISTRY: ${{ steps.login-ecr.outputs.registry }}
-          IMAGE_TAG: ${{ env.IMAGE_TAG }}
-        run: bash rabbit/deploy.sh
+          STATUS=Pending
+          while [[ "$STATUS" =~ ^(Pending|InProgress|Delayed)$ ]]; do
+            sleep 10
+            STATUS=$(aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query Status --output text || echo Pending)
+          done
+
+          aws ssm get-command-invocation --command-id "$COMMAND" --instance-id "$SERVER" --query '[StandardOutputContent,StandardErrorContent]' --output text || true
+          [ "$STATUS" = Success ]
+
+      - name: Remove failed images from ECR
+        if: always() && steps.push.outputs.new && steps.deploy.outcome != 'success'
+        run: |
+          for REPO in ${{ steps.push.outputs.new }}; do
+            aws ecr batch-delete-image --repository-name $REPO --image-ids imageTag="$IMAGE_TAG"
+          done
