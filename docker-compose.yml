@@ -21,7 +21,7 @@ services:
       - mongodb
 
   mongodb:
-    image: mongo:8.0.32
+    image: mongo:7.0
     container_name: rabbit-mongodb
     restart: unless-stopped
     volumes:
