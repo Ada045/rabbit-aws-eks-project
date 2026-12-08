@@ -6,7 +6,7 @@ ECR=926337676555.dkr.ecr.eu-west-2.amazonaws.com
 export IMAGE_TAG=$1
 
 cd /home/ubuntu/rabbit-lms
-[ -f rabbit/.env ] || { echo "No rabbit/.env file in $PWD"; exit 1; }
+[ -f .env ] || { echo "No .env file in $PWD"; exit 1; }
 
 start() {
   docker compose up -d --force-recreate backend frontend
