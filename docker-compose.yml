@@ -1,0 +1,31 @@
+services:
+
+  frontend:
+    image: 926337676555.dkr.ecr.eu-west-2.amazonaws.com/rabbit-frontend:${IMAGE_TAG}
+    container_name: rabbit-frontend
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:80"
+    depends_on:
+      - backend
+
+  backend:
+    image: 926337676555.dkr.ecr.eu-west-2.amazonaws.com/rabbit-backend:${IMAGE_TAG}
+    container_name: rabbit-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      - mongodb
+
+  mongodb:
+    image: mongo:8.0.32
+    container_name: rabbit-mongodb
+    restart: unless-stopped
+    volumes:
+      - mongodb_data:/data/db
+
+volumes:
+  mongodb_data:
