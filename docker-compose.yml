@@ -1,9 +1,18 @@
+x-logging: &cloudwatch
+  driver: awslogs
+  options:
+    awslogs-region: eu-west-2
+    awslogs-group: /3app-server/rabbit
+    tag: "{{.Name}}"
+    mode: non-blocking
+    
 services:
 
   frontend:
     image: 926337676555.dkr.ecr.eu-west-2.amazonaws.com/rabbit-frontend:${IMAGE_TAG}
     container_name: rabbit-frontend
     restart: unless-stopped
+    logging: *cloudwatch
     ports:
       - "127.0.0.1:8080:80"
     depends_on:
@@ -13,6 +22,7 @@ services:
     image: 926337676555.dkr.ecr.eu-west-2.amazonaws.com/rabbit-backend:${IMAGE_TAG}
     container_name: rabbit-backend
     restart: unless-stopped
+    logging: *cloudwatch
     env_file:
       - .env
     ports:
@@ -24,6 +34,7 @@ services:
     image: mongo:7.0
     container_name: rabbit-mongodb
     restart: unless-stopped
+    logging: *cloudwatch
     volumes:
       - mongodb_data:/data/db
 
